@@ -75,4 +75,113 @@ function planSpaceAssignments(sourceRows, targetRows, sourceSpaces, targetSpaces
   return result;
 }
 
-module.exports = { normalizeName, planSpaceAssignments };
+/**
+ * 全账号汇聚规划：把「同一会话（lineage）在任一账号上的命名分组归属」
+ * 作为权威，补齐它在其他账号副本上的归属。
+ *
+ * 背景：WorkDaddy 的自动复制是「切出账号 -> 切入账号」单向的。若切出账号
+ * 本身把会话放在日期分组（seed），命名分组归属就永远同步不过去，导致同一
+ * 会话在 A 账号是「中青看点」、在 B/C 账号却掉进日期分组。本函数改为扫描
+ * 所有账号，取命名分组（source_kind='user'）为权威归属，回写所有副本。
+ *
+ * @param {Array} members 每个 lineage 的副本列表：
+ *   [{ lineageId, copies: [{ uid, sessionId, spaceId }] }]
+ * @param {Array} spaceRows 所有账号的 spaces 行（完整字段，含 device_id / sort_order）：
+ *   [{ id, user_id, name, source_kind, device_id, sort_order, ... }]
+ * @param {Object} options { createMissing:boolean } 目标缺同名分组时是否新建
+ * @returns {Object} {
+ *   assignments: [{uid, sessionId, spaceId, spaceName, reason}],
+ *   createSpaces: [{tempId, uid, name, deviceId, sortOrder, sourceSpaceId}]
+ * }
+ *   createSpaces 的 tempId 以 "new:" 开头；daemon 新建后用真实 id 替换 assignments.spaceId。
+ */
+function planGlobalSpaceAssignments(members, spaceRows, options = {}) {
+  const createMissing = options.createMissing === true;
+  // 每个账号的分组 id -> 完整行；以及 分组名 -> id（仅未删除）
+  const spacesByUid = new Map();
+  for (const s of (Array.isArray(spaceRows) ? spaceRows : [])) {
+    const uid = String(s.user_id || '');
+    if (!uid) continue;
+    if (!spacesByUid.has(uid)) spacesByUid.set(uid, { byId: new Map(), byName: new Map(), maxSort: 0 });
+    const idx = spacesByUid.get(uid);
+    const name = normalizeName(s.name);
+    idx.byId.set(String(s.id), s);
+    if (name && !idx.byName.has(name)) idx.byName.set(name, String(s.id));
+    const so = Number(s.sort_order || 0);
+    if (so > idx.maxSort) idx.maxSort = so;
+  }
+
+  const assignments = [];
+  const createSpaces = [];
+  const seenSession = new Set();
+  const pendingCreates = new Map(); // key=uid|name -> tempId
+  let createSeq = 0;
+
+  for (const lineage of (Array.isArray(members) ? members : [])) {
+    const copies = Array.isArray(lineage && lineage.copies) ? lineage.copies : [];
+    if (copies.length < 2) continue; // 单副本无需同步
+
+    // 收集该 lineage 上所有「命名分组」归属，按分组名统计，取出现最多者。
+    // 同时记住该命名分组的源行（用于新建时继承 device_id 等）。
+    const nameVotes = new Map();
+    const nameSourceSpace = new Map();
+    for (const c of copies) {
+      const idx = spacesByUid.get(String(c.uid || ''));
+      const space = idx && idx.byId.get(String(c.spaceId || ''));
+      if (!space || String(space.source_kind || '') !== 'user') continue;
+      const name = normalizeName(space.name);
+      if (!name) continue;
+      nameVotes.set(name, (nameVotes.get(name) || 0) + 1);
+      if (!nameSourceSpace.has(name)) nameSourceSpace.set(name, space);
+    }
+    if (!nameVotes.size) continue; // 没有任何账号归到命名分组，不动
+    let authoritativeName = '';
+    let maxVotes = 0;
+    for (const [name, votes] of nameVotes) {
+      if (votes > maxVotes) { maxVotes = votes; authoritativeName = name; }
+    }
+    if (!authoritativeName) continue;
+    const sourceSpace = nameSourceSpace.get(authoritativeName);
+
+    // 对每个副本：目标没有同名分组 -> 视选项新建或跳过；当前不在权威分组 -> 回写。
+    for (const c of copies) {
+      const uid = String(c.uid || '');
+      const sessionId = String(c.sessionId || '');
+      const key = JSON.stringify([uid, sessionId]);
+      if (seenSession.has(key)) continue;
+      const idx = spacesByUid.get(uid);
+      if (!idx) continue;
+
+      let targetSpaceId = idx.byName.get(authoritativeName);
+      if (!targetSpaceId && createMissing) {
+        const createKey = uid + '|' + authoritativeName;
+        if (pendingCreates.has(createKey)) {
+          targetSpaceId = pendingCreates.get(createKey);
+        } else {
+          const tempId = 'new:' + (++createSeq);
+          pendingCreates.set(createKey, tempId);
+          createSpaces.push({
+            tempId,
+            uid,
+            name: authoritativeName,
+            deviceId: String(sourceSpace && sourceSpace.device_id || ''),
+            sortOrder: idx.maxSort + 1,
+            sourceSpaceId: String(sourceSpace && sourceSpace.id || ''),
+          });
+          idx.maxSort += 1;
+          targetSpaceId = tempId;
+        }
+      }
+      if (!targetSpaceId) continue; // 目标账号没有同名分组且不新建，跳过
+      if (String(c.spaceId || '') === targetSpaceId) continue; // 已归属，跳过
+      seenSession.add(key);
+      assignments.push({
+        uid, sessionId, spaceId: targetSpaceId, spaceName: authoritativeName,
+        reason: targetSpaceId.startsWith('new:') ? 'create-and-assign' : 'global-authoritative',
+      });
+    }
+  }
+  return { assignments, createSpaces };
+}
+
+module.exports = { normalizeName, planSpaceAssignments, planGlobalSpaceAssignments };
