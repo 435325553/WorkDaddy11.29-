@@ -6731,6 +6731,116 @@ async function syncAllSessionSpaces() {
   }
 }
 
+// ===== 分组删除/归档同步（带开关，默认关闭）=====
+const SPACE_SYNC_SETTINGS_FILE = path.join(DATA_DIR, 'space-sync-settings.json');
+const SPACE_SYNC_STATE_FILE = path.join(DATA_DIR, 'space-sync-state.json');
+
+function readSpaceSyncSettings() {
+  let syncDeletion = false;
+  try {
+    if (fs.existsSync(SPACE_SYNC_SETTINGS_FILE)) {
+      const v = JSON.parse(fs.readFileSync(SPACE_SYNC_SETTINGS_FILE, 'utf8'));
+      syncDeletion = v.syncDeletion === true;
+    }
+  } catch (_) {}
+  return { syncDeletion };
+}
+function writeSpaceSyncSettings(settings) {
+  const value = { syncDeletion: !!(settings && settings.syncDeletion) };
+  fs.writeFileSync(SPACE_SYNC_SETTINGS_FILE, JSON.stringify(value, null, 2));
+  return value;
+}
+function readSpaceSyncState() {
+  try {
+    if (fs.existsSync(SPACE_SYNC_STATE_FILE)) {
+      const v = JSON.parse(fs.readFileSync(SPACE_SYNC_STATE_FILE, 'utf8'));
+      if (v && typeof v === 'object' && v.deletedSpaces && typeof v.deletedSpaces === 'object') return v;
+    }
+  } catch (_) {}
+  return { deletedSpaces: {} };
+}
+function writeSpaceSyncState(state) {
+  fs.writeFileSync(SPACE_SYNC_STATE_FILE, JSON.stringify(state, null, 2));
+}
+
+/**
+ * 检测分组软删除事件：对比每个 space 的 deleted_at 与上次记录。
+ * 只关注命名分组（source_kind='user'）；seed 由官方自动管理，不同步删除。
+ */
+async function detectDeletedSpaces() {
+  const rows = await sqliteQuery(
+    'SELECT id, user_id, name, source_kind, deleted_at FROM spaces;',
+    []
+  );
+  const state = readSpaceSyncState();
+  const prev = state.deletedSpaces || {};
+  const events = [];
+  const next = {};
+  for (const row of rows) {
+    const id = String(row.id || '');
+    if (!id) continue;
+    const del = Number(row.deleted_at || -1);
+    next[id] = del;
+    // 新软删除：之前是 -1（或不存在），现在是非 -1 时间戳。
+    if (del !== -1 && String(row.source_kind || '') === 'user' && !(Number(prev[id]) !== -1)) {
+      events.push({ uid: String(row.user_id || ''), spaceId: id, name: String(row.name || ''), deletedAt: del });
+    }
+  }
+  return { events, state: { deletedSpaces: next } };
+}
+
+/**
+ * 分组删除同步轮询：检测新删除事件，开关开启时同步到其他账号。
+ * 开关关闭时也持续记录删除状态，避免开启后把历史事件补删一遍。
+ */
+async function pollSpaceDeletionSync() {
+  if (PROFILE.kind !== 'workbuddy' || accountSwitchInProgress) return;
+  try {
+    const { events, state } = await detectDeletedSpaces();
+    writeSpaceSyncState(state);
+    if (!events.length) return;
+    const settings = readSpaceSyncSettings();
+    if (!settings.syncDeletion) {
+      log('[spaces-del] 检测到 ' + events.length + ' 个分组删除，开关关闭，未同步');
+      return;
+    }
+    const allSpaces = await sqliteQuery(
+      'SELECT id, user_id, name, source_kind, deleted_at FROM spaces;',
+      []
+    );
+    const allSessions = await sqliteQuery(
+      'SELECT id, user_id, space_id FROM sessions WHERE deleted_at IS NULL AND space_id IS NOT NULL AND space_id != \'\';',
+      []
+    );
+    let spacesDeleted = 0, sessionsCleared = 0;
+    for (const event of events) {
+      const plan = sessionSpaceSync.planDeletionSync(event, allSpaces, allSessions);
+      for (const t of plan.spaces) {
+        const r = await sqliteRun(
+          'UPDATE spaces SET deleted_at = ?, updated_at = ? WHERE id = ? AND user_id = ? AND deleted_at = -1;',
+          [t.deletedAt, Date.now(), t.spaceId, t.uid]
+        );
+        if (r && r.changes) spacesDeleted++;
+      }
+      // 清空归属这些已删分组的会话。
+      const targetIds = new Set(plan.spaces.map(t => t.spaceId));
+      for (const s of plan.sessions) {
+        if (!targetIds.has(String((allSessions.find(x => x.id === s.id) || {}).space_id || ''))) continue;
+        const r = await sqliteRun(
+          'UPDATE sessions SET space_id = \'\' WHERE id = ? AND user_id = ?;',
+          [s.id, s.uid]
+        );
+        if (r && r.changes) sessionsCleared++;
+      }
+    }
+    if (spacesDeleted || sessionsCleared) {
+      log('[spaces-del] 同步删除 ' + spacesDeleted + ' 个分组 / 清空 ' + sessionsCleared + ' 个会话归属');
+    }
+  } catch (e) {
+    log('[spaces-del] 检测失败: ' + String(e.message || e).slice(0, 160));
+  }
+}
+
 function resolveAutoCopyTargetId(sourceUid, targetUid, sessionId) {
   const source = String(sourceUid || '').trim();
   const target = String(targetUid || '').trim();
@@ -12476,6 +12586,18 @@ function handleApi(req, res) {
     }).catch((error) => json(res, 500, { ok: false, error: error.message }));
   }
 
+  // 分组删除/归档同步开关：GET 读取、POST 设置
+  if (req.method === 'GET' && p === '/api/space-sync-settings') {
+    return json(res, 200, { ok: true, ...readSpaceSyncSettings() });
+  }
+  if (req.method === 'POST' && p === '/api/space-sync-settings') {
+    return readBody(req).then((body) => {
+      const settings = writeSpaceSyncSettings({ syncDeletion: body && body.syncDeletion === true });
+      log('[spaces-del] 删除同步开关 -> ' + (settings.syncDeletion ? '开' : '关'));
+      return json(res, 200, { ok: true, ...settings });
+    }).catch((error) => json(res, 500, { ok: false, error: error.message }));
+  }
+
   // 会话列表：GET /api/sessions?uid=<账号uid>&range=today|7d|30d|all（uid 缺省=当前账号；uid=空=全部账号）
   if (req.method === 'GET' && p === '/api/sessions') {
     normalizeAutoCopyLineages(DATA_DIR);
@@ -14101,6 +14223,11 @@ const sessionCwdRepairTimer = setInterval(() => {
   repairMissingSessionWorkspaces().catch((error) => log('[sessions-cwd-repair] 定时修复失败: ' + error.message));
 }, 5000);
 sessionCwdRepairTimer.unref && sessionCwdRepairTimer.unref();
+// 分组删除/归档同步轮询（10 秒），默认开关关闭，仅记录删除事件不改动数据。
+const spaceDeletionSyncTimer = setInterval(() => {
+  pollSpaceDeletionSync().catch((error) => log('[spaces-del] 轮询失败: ' + error.message));
+}, 10000);
+spaceDeletionSyncTimer.unref && spaceDeletionSyncTimer.unref();
 log('WorkBuddy 多账号切换器启动 (CDP 模式)');
 log(`登录信息文件: ${currentAuthFile() || '(未唯一确认)'}`);
 log(`备份目录: ${DATA_DIR}`);
