@@ -6635,6 +6635,102 @@ async function syncSessionSpaces(sourceUid, targetUid) {
   }
 }
 
+/**
+ * 全账号汇聚式分组归属同步（全局权威）。
+ * 扫描所有备份账号的 lineage 成员，取「任一账号上的命名分组（source_kind='user'）」
+ * 为权威归属，把所有副本中还在日期分组/空分组的会话回写到同名命名分组。
+ * 解决「切出账号本身在日期分组时，命名分组归属永远同步不过去」的问题。
+ * 只写 sessions.space_id，不新建分组、不生成 "(2)" 副本、不覆盖已有命名分组。
+ */
+async function syncAllSessionSpaces() {
+  if (PROFILE.kind !== 'workbuddy' || typeof getAutoCopyRules !== 'function' ||
+      typeof getAutoCopySessionMemberRecords !== 'function') {
+    return { ok: false, error: '当前客户端不支持会话分组同步' };
+  }
+  try {
+    const uids = [...new Set(listAccounts(DATA_DIR).map(a => String(a.uid || '')).filter(uid => uid && !sessionAccountAmbiguous(uid)))];
+    if (!uids.length) return { ok: true, accounts: 0, lineages: 0, updated: 0 };
+
+    // 1) 收集所有 lineageId（并集，去重）。
+    const lineageIds = new Set();
+    for (const uid of uids) {
+      const all = getAutoCopyRules(DATA_DIR, uid).allLineages || {};
+      for (const lid of Object.values(all)) if (lid) lineageIds.add(String(lid));
+    }
+    if (!lineageIds.size) return { ok: true, accounts: uids.length, lineages: 0, updated: 0 };
+
+    // 2) 每个 lineage 的跨账号副本，查其当前 space_id。
+    const members = [];
+    const sessionIds = new Set();
+    for (const lid of lineageIds) {
+      const records = getAutoCopySessionMemberRecords(DATA_DIR, lid);
+      const copies = [];
+      for (const rec of records) {
+        if (!uids.includes(rec.uid)) continue;
+        copies.push({ uid: rec.uid, sessionId: rec.id, spaceId: '' });
+        sessionIds.add(rec.id);
+      }
+      if (copies.length >= 2) members.push({ lineageId: lid, copies });
+    }
+    if (!sessionIds.size) return { ok: true, accounts: uids.length, lineages: members.length, updated: 0 };
+
+    // 3) 批量查 session -> space_id。
+    const ids = [...sessionIds];
+    const rows = await sqliteQuery(
+      'SELECT id, user_id, space_id FROM sessions WHERE id IN (' + sqlPlaceholders(ids) + ') AND deleted_at IS NULL;',
+      ids
+    );
+    const spaceById = new Map(rows.map(r => [String(r.id), String(r.space_id || '')]));
+    for (const lineage of members) {
+      for (const c of lineage.copies) c.spaceId = spaceById.get(c.sessionId) || '';
+    }
+
+    // 4) 所有账号的 spaces（含命名/日期两种，用于权威判定 + 同名复用 + 新建继承）。
+    const spaceRows = await sqliteQuery(
+      'SELECT id, user_id, name, source_kind, device_id, sort_order, primary_folder_path, create_folder_path FROM spaces WHERE deleted_at = -1;',
+      []
+    );
+
+    // 5) 计算权威归属（缺同名分组时新建）。
+    const plan = sessionSpaceSync.planGlobalSpaceAssignments(members, spaceRows, { createMissing: true });
+
+    // 6) 先新建缺失的命名分组，建立 tempId -> 真实 id 映射。
+    const tempToReal = new Map();
+    const now = Date.now();
+    let localDeviceId = '';
+    try { localDeviceId = String(fs.readFileSync(path.join(DATA_DIR, 'installation-id'), 'utf8')).trim(); } catch (_) {}
+    let created = 0;
+    for (const cs of plan.createSpaces) {
+      const newId = crypto.randomUUID();
+      const deviceId = cs.deviceId || localDeviceId || '';
+      await sqliteRun(
+        'INSERT INTO spaces (id, user_id, device_id, name, pinned, sort_order, status, transport, deleted_at, created_at, updated_at, source_kind, last_activity_at) ' +
+        'VALUES (?, ?, ?, ?, 0, ?, \'active\', \'local\', -1, ?, ?, \'user\', ?);',
+        [newId, cs.uid, deviceId, cs.name, cs.sortOrder, now, now, now]
+      );
+      tempToReal.set(cs.tempId, newId);
+      created++;
+    }
+    if (created) log('[sessions-spaces] 新建命名分组 ' + created + ' 个');
+
+    // 7) 回写会话归属，替换 tempId 为真实 id。
+    let updated = 0;
+    for (const item of plan.assignments) {
+      const spaceId = tempToReal.get(item.spaceId) || item.spaceId;
+      const r = await sqliteRun(
+        'UPDATE sessions SET space_id = ? WHERE id = ? AND user_id = ? AND deleted_at IS NULL;',
+        [spaceId, item.sessionId, item.uid]
+      );
+      if (r && r.changes) updated++;
+    }
+    if (updated) log('[sessions-spaces] 全局权威同步 ' + updated + ' 项 (' + members.length + ' 个 lineage)');
+    return { ok: true, accounts: uids.length, lineages: members.length, created, updated };
+  } catch (e) {
+    log('[sessions-spaces] 全局同步未确认: ' + String(e.message || e).slice(0, 160));
+    return { ok: false, error: String(e.message || e).slice(0, 200) };
+  }
+}
+
 function resolveAutoCopyTargetId(sourceUid, targetUid, sessionId) {
   const source = String(sourceUid || '').trim();
   const target = String(targetUid || '').trim();
@@ -6906,6 +7002,8 @@ async function refreshCopiedSessionList(job) {
   if (job) {
     await syncSessionPins(job.sourceUid, job.targetUid);
     await syncSessionSpaces(job.sourceUid, job.targetUid);
+    // 全局权威回流：把命名分组归属补齐到所有账号的历史副本。
+    await syncAllSessionSpaces();
   }
   if (!job || !(job.copied || job.partial || job.conflicts || job.openSessionId)) return false;
   return refreshWorkBuddySessionList(job.targetUid, 'sessions-auto-copy');
@@ -12367,17 +12465,14 @@ function handleApi(req, res) {
     }).catch((error) => json(res, 400, { ok: false, error: error.message }));
   }
 
-  // 手动触发全量分组归属同步：POST /api/sessions/sync-spaces
-  // 遍历所有账号对，把源会话的 spaces 分组按名称映射到目标账号同名分组。
+  // 手动触发全局权威分组归属同步：POST /api/sessions/sync-spaces
+  // 扫描所有账号的 lineage，取任一账号的命名分组为权威，回写所有副本。
   // 只写 sessions.space_id，不新建分组、不生成 "(2)" 副本。
   if (req.method === 'POST' && p === '/api/sessions/sync-spaces') {
     return readBody(req).then(async () => {
-      if (PROFILE.kind !== 'workbuddy') return json(res, 400, { ok: false, error: '当前客户端不支持会话分组同步' });
-      const uids = [...new Set(listAccounts(DATA_DIR).map(a => String(a.uid || '')).filter(uid => uid && !sessionAccountAmbiguous(uid)))];
-      const pairs = [];
-      for (const source of uids) for (const target of uids) if (source !== target) pairs.push([source, target]);
-      for (const [source, target] of pairs) await syncSessionSpaces(source, target);
-      return json(res, 200, { ok: true, accounts: uids.length, pairs: pairs.length });
+      const result = await syncAllSessionSpaces();
+      if (result.ok === false) return json(res, 400, result);
+      return json(res, 200, result);
     }).catch((error) => json(res, 500, { ok: false, error: error.message }));
   }
 
