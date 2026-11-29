@@ -8088,6 +8088,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
         '<div class="wbs-account-settings-section">悬浮窗口</div>' +
         '<label class="wbs-account-settings-toggle"><span>鼠标悬浮显示账号备注</span><span class="wbs-switch"><input type="checkbox" data-account-note-hover><span class="wbs-switch-slider"></span></span></label>' +
         '<label class="wbs-account-settings-toggle"><span>鼠标悬浮显示成长计划</span><span class="wbs-switch"><input type="checkbox" data-growth-plan-hover><span class="wbs-switch-slider"></span></span></label>' +
+        '<label class="wbs-account-settings-toggle"><span>删除分组时同步到其他账号</span><span class="wbs-switch"><input type="checkbox" data-space-sync-deletion><span class="wbs-switch-slider"></span></span></label>' +
         '<div class="wbs-password-error" role="alert"></div><div class="wbs-modal-actions">' +
         '<button class="wbs-modal-btn" type="button" data-order-cancel>取消</button>' +
         '<button class="wbs-modal-btn wbs-modal-ok" type="button" data-order-save>保存</button></div></div>';
@@ -8097,6 +8098,10 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
       mask.querySelector('[data-rotation-reminder]').checked = rotationReminderEnabled();
       mask.querySelector('[data-account-note-hover]').checked = accountNoteHoverEnabled();
       mask.querySelector('[data-growth-plan-hover]').checked = growthPlanHoverEnabled();
+      // 分组删除同步开关从 daemon 读取（服务端配置，跨面板持久）
+      api('/api/space-sync-settings').then(function (r) {
+        if (r && r.ok) mask.querySelector('[data-space-sync-deletion]').checked = !!r.syncDeletion;
+      }).catch(function () {});
       var busy = false, dragged = null;
       function close() {
         if (busy) return;
@@ -8176,12 +8181,19 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
         var reminder = mask.querySelector('[data-rotation-reminder]').checked;
         var noteHover = mask.querySelector('[data-account-note-hover]').checked;
         var growthHover = mask.querySelector('[data-growth-plan-hover]').checked;
+        var spaceSyncDeletion = mask.querySelector('[data-space-sync-deletion]').checked;
         busy = true;
         mask.querySelectorAll('button,input,select').forEach(function (node) { node.disabled = true; });
         mask.querySelector('[data-order-save]').textContent = '保存中…';
         api('/api/accounts/order', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ mode: mode, uids: ordered.map(function (a) { return a.uid; }) }) })
           .then(function (result) {
             return savePersonaSettings().then(function () { return result; });
+          }).then(function (result) {
+            // 分组删除同步开关写入 daemon（失败不影响其他设置保存）
+            return api('/api/space-sync-settings', {
+              method: 'POST', headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ syncDeletion: spaceSyncDeletion })
+            }).then(function () { return result; }).catch(function () { return result; });
           }).then(function (result) {
             state.accountOrder = result.accountOrder;
             var ranks = new Map(); ordered.forEach(function (a, index) { ranks.set(a.uid, index + 1); });
