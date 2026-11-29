@@ -549,7 +549,7 @@ const primaryAccountStore = createPrimaryAccountStore(DATA_DIR, (uid) => fs.exis
 // 1.2.81：在共享目标分支加入视频壁纸及失败重试、主题路径边界修复。
 // 1.2.85：成长计划连续登录奖励支持在面板内直接领取到对应账号。
 const DAEMON_VERSION = '1.2.88';
-const DAEMON_BUILD_ID = 'release-1.2.88-sidebar-indexed-sessions';
+const DAEMON_BUILD_ID = 'release-1.2.88-wb5121-keyfix';
 const usageReporter = createUsageReporter({ profile: PROFILE.id, version: DAEMON_VERSION });
 configureAutomationRuntime({version: DAEMON_VERSION, profileId: PROFILE.id, platform: process.platform});
 const automationDiscovery = createAutomationDiscovery({
