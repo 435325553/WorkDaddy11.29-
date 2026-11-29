@@ -146,6 +146,44 @@ function wdCompatWindowsExeCandidates(options = {}) {
     pathApi.join(localAppData, 'Programs', 'WorkBuddy', 'WorkBuddy.exe'),
     pathApi.join(localAppData, 'Programs', 'WorkBuddyAI', 'WorkBuddyAI.exe'),
   );
+
+  // WorkBuddy 5.12+ moved the real Electron binary from the app root into
+  // <installRoot>\versions\<version>\WorkBuddy-app.exe, while the root
+  // WorkBuddy.exe became an activation launcher. With ELECTRON_RUN_AS_NODE=1
+  // the launcher only prints "activation-log ... child-started" and exits 0
+  // without executing our key script, so wdCompatStaticKey() sees exit=0 with
+  // no WD_COMPAT_KEY and every $wbEncrypted field stays undecrypted.
+  // Scan every plausible install root / product name, newest version first.
+  const roots = [
+    process.env.ProgramFiles,
+    process.env['ProgramFiles(x86)'],
+    process.env.ProgramW6432,
+    pathApi.join(localAppData, 'Programs'),
+  ].filter(Boolean);
+  const products = [
+    { dir: 'WorkBuddy', app: 'WorkBuddy-app.exe' },
+    { dir: 'WorkBuddyAI', app: 'WorkBuddyAI-app.exe' },
+    { dir: 'WorkBuddy', app: 'WorkBuddyAI-app.exe' },
+  ];
+  const versionParts = (name) => {
+    const m = /^(\d+)\.(\d+)\.(\d+)(?:\.(\d+))?$/.exec(name);
+    return m ? [Number(m[1]), Number(m[2]), Number(m[3]), Number(m[4] || 0)] : null;
+  };
+  for (const root of roots) {
+    for (const product of products) {
+      const versionsDir = pathApi.join(root, product.dir, 'versions');
+      let entries;
+      try { entries = fs.readdirSync(versionsDir, { withFileTypes: true }); } catch (_) { continue; }
+      const dirs = entries
+        .filter((entry) => entry.isDirectory() && versionParts(entry.name))
+        .sort((a, b) => {
+          const pa = versionParts(a.name), pb = versionParts(b.name);
+          for (let i = 0; i < 4; i++) if (pb[i] !== pa[i]) return pb[i] - pa[i];
+          return 0;
+        });
+      for (const dir of dirs) candidates.push(pathApi.join(versionsDir, dir.name, product.app));
+    }
+  }
   return [...new Set(candidates.filter(Boolean))];
 }
 
@@ -570,7 +608,7 @@ function sanitizeModel(model, opts) {
 
 function checkinDisplayValue(record, today) {
   if (!record || record.date !== today || !record.ok) return null;
-  return { ok: !!record.ok, already: !!record.already, code: record.code, message: record.message };
+  return { ok: !!record.ok, already: !!record.already, code: record.code, message: record.message, date: record.date };
 }
 
 function readModelsFile(file = workbuddyModelsFile()) {
