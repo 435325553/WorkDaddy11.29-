@@ -184,4 +184,43 @@ function planGlobalSpaceAssignments(members, spaceRows, options = {}) {
   return { assignments, createSpaces };
 }
 
-module.exports = { normalizeName, planSpaceAssignments, planGlobalSpaceAssignments };
+/**
+ * 删除/归档分组同步规划。
+ * 源账号软删除了一个命名分组（deleted_at != -1），在其他账号找到同名分组，
+ * 生成同步删除指令；同时列出需要清空 session.space_id 的会话，避免会话
+ * 挂在已删除分组上。
+ *
+ * @param {Object} event 删除事件 { uid, spaceId, name, deletedAt }
+ * @param {Array} spaceRows 所有账号的 spaces 行（含已删除）
+ * @param {Array} sessionRows 可能受影响会话 [{ id, user_id, space_id }]
+ * @returns {Object} { spaces: [{uid, spaceId, deletedAt}], sessions: [{id, uid}] }
+ */
+function planDeletionSync(event, spaceRows, sessionRows) {
+  const sourceUid = String((event && event.uid) || '');
+  const sourceSpaceId = String((event && event.spaceId) || '');
+  const name = normalizeName(event && event.name);
+  const deletedAt = Number((event && event.deletedAt) || 0) || Date.now();
+  if (!sourceUid || !sourceSpaceId || !name) return { spaces: [], sessions: [] };
+
+  // 找其他账号的同名、未删除分组。
+  const targets = [];
+  for (const s of (Array.isArray(spaceRows) ? spaceRows : [])) {
+    const uid = String(s.user_id || '');
+    if (uid === sourceUid) continue;
+    if (normalizeName(s.name) !== name) continue;
+    if (Number(s.deleted_at || -1) !== -1) continue; // 已删除，跳过
+    targets.push({ uid, spaceId: String(s.id), name, deletedAt });
+  }
+  if (!targets.length) return { spaces: [], sessions: [] };
+
+  // 需要清空的会话：归属在上面任一待删分组上的会话。
+  const targetSpaceIds = new Set(targets.map(t => t.spaceId));
+  const sessions = [];
+  for (const row of (Array.isArray(sessionRows) ? sessionRows : [])) {
+    const sid = String(row.space_id || '');
+    if (targetSpaceIds.has(sid)) sessions.push({ id: String(row.id), uid: String(row.user_id || '') });
+  }
+  return { spaces: targets, sessions };
+}
+
+module.exports = { normalizeName, planSpaceAssignments, planGlobalSpaceAssignments, planDeletionSync };
