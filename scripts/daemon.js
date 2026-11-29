@@ -33,6 +33,7 @@ const net = require('net');
 const { inspectPersona, copyPersona, readPersonaSettings, listPersonaSources, configurePersona, dismissPersonaNotice, syncSharedPersonaForSwitch } = require('./persona.js');
 let sessionSync = require('./session-sync.js');
 const { createSessionPinSync, readPinsInRenderer, applyPinsInRenderer } = require('./session-pin-sync');
+const sessionSpaceSync = require('./session-space-sync.js');
 const {createCodeBuddyFiles} = require('./codebuddy-files.js');
 const { createAccountCreditCache } = require('./account-credit-cache.js');
 const { spawn, spawnSync, execFile } = require('child_process');
@@ -6570,6 +6571,70 @@ async function flushSessionPins() {
   catch (_) { log('[sessions-pins] 置顶恢复未确认，稍后重试'); }
 }
 
+/**
+ * 会话分组全量同步：把源账号所有会话的分组归属，按「分组名称」映射到
+ * 目标账号已有同名分组下的对应会话。覆盖所有已建立的 lineage 关联，
+ * 不只本轮复制的会话——这样旧副本也能补上分组。
+ * 只写 sessions.space_id，不创建分组、不碰会话正文、不生成 "(2)" 副本。
+ * @param {string} sourceUid 源账号 uid
+ * @param {string} targetUid 目标账号 uid
+ */
+async function syncSessionSpaces(sourceUid, targetUid) {
+  if (PROFILE.kind !== 'workbuddy' || typeof getAutoCopyRules !== 'function') return;
+  sourceUid = String(sourceUid || ''); targetUid = String(targetUid || '');
+  if (!sourceUid || !targetUid || sourceUid === targetUid) return;
+  if (sessionAccountAmbiguous(sourceUid) || sessionAccountAmbiguous(targetUid)) return;
+  try {
+    // 源账号所有会话的 lineage 映射（不限启用的自动复制规则）。
+    const lineageBySession = getAutoCopyRules(DATA_DIR, sourceUid).allLineages || {};
+    const sourceIds = Object.keys(lineageBySession);
+    if (!sourceIds.length) return;
+    const lineageIds = [...new Set(sourceIds.map(id => lineageBySession[id]).filter(Boolean))];
+    const mappings = getAutoCopyMappings(DATA_DIR, lineageIds, targetUid);
+
+    // 源会话 id -> 目标会话 id（只保留映射成功的配对）。
+    const pairs = new Map();
+    for (const sourceId of sourceIds) {
+      const mapping = mappings.get(lineageBySession[sourceId]);
+      const targetId = mapping && String(mapping.targetId || '');
+      if (targetId && targetId !== sourceId) pairs.set(sourceId, targetId);
+    }
+    if (!pairs.size) return;
+
+    const sessionIds = [...new Set([...pairs.keys(), ...pairs.values()])];
+    const rows = await sqliteQuery(
+      'SELECT id, user_id, space_id FROM sessions WHERE id IN (' + sqlPlaceholders(sessionIds) + ') AND deleted_at IS NULL;',
+      sessionIds
+    );
+    const sourceRows = rows.filter(row => String(row.user_id) === sourceUid);
+    const targetRows = rows.filter(row => String(row.user_id) === targetUid);
+    if (!sourceRows.length || !targetRows.length) return;
+
+    // spaces 表 user_id 也走同一身份断言，避免跨账号串数据。
+    const spaces = await sqliteQuery(
+      'SELECT id, user_id, name, source_kind FROM spaces WHERE user_id IN (?, ?) AND deleted_at = -1;',
+      [sourceUid, targetUid]
+    );
+    const sourceSpaces = spaces.filter(s => String(s.user_id) === sourceUid);
+    const targetSpaces = spaces.filter(s => String(s.user_id) === targetUid);
+
+    const plan = sessionSpaceSync.planSpaceAssignments(sourceRows, targetRows, sourceSpaces, targetSpaces, pairs);
+    if (!plan.length) return;
+
+    let updated = 0;
+    for (const item of plan) {
+      await sqliteRun(
+        'UPDATE sessions SET space_id = ? WHERE id = ? AND user_id = ? AND deleted_at IS NULL AND COALESCE(space_id, \'\') = \'\';',
+        [item.spaceId, item.targetId, targetUid]
+      );
+      updated++;
+    }
+    if (updated) log('[sessions-spaces] ' + sourceUid.slice(0, 8) + ' -> ' + targetUid.slice(0, 8) + ' 分组归属同步 ' + updated + ' 项');
+  } catch (e) {
+    log('[sessions-spaces] 分组归属同步未确认，保留原状: ' + String(e.message || e).slice(0, 160));
+  }
+}
+
 function resolveAutoCopyTargetId(sourceUid, targetUid, sessionId) {
   const source = String(sourceUid || '').trim();
   const target = String(targetUid || '').trim();
@@ -6838,7 +6903,10 @@ async function refreshWorkBuddySessionList(targetUid, reason = 'sessions') {
 }
 
 async function refreshCopiedSessionList(job) {
-  if (job) await syncSessionPins(job.sourceUid, job.targetUid);
+  if (job) {
+    await syncSessionPins(job.sourceUid, job.targetUid);
+    await syncSessionSpaces(job.sourceUid, job.targetUid);
+  }
   if (!job || !(job.copied || job.partial || job.conflicts || job.openSessionId)) return false;
   return refreshWorkBuddySessionList(job.targetUid, 'sessions-auto-copy');
 }
@@ -12299,6 +12367,20 @@ function handleApi(req, res) {
     }).catch((error) => json(res, 400, { ok: false, error: error.message }));
   }
 
+  // 手动触发全量分组归属同步：POST /api/sessions/sync-spaces
+  // 遍历所有账号对，把源会话的 spaces 分组按名称映射到目标账号同名分组。
+  // 只写 sessions.space_id，不新建分组、不生成 "(2)" 副本。
+  if (req.method === 'POST' && p === '/api/sessions/sync-spaces') {
+    return readBody(req).then(async () => {
+      if (PROFILE.kind !== 'workbuddy') return json(res, 400, { ok: false, error: '当前客户端不支持会话分组同步' });
+      const uids = [...new Set(listAccounts(DATA_DIR).map(a => String(a.uid || '')).filter(uid => uid && !sessionAccountAmbiguous(uid)))];
+      const pairs = [];
+      for (const source of uids) for (const target of uids) if (source !== target) pairs.push([source, target]);
+      for (const [source, target] of pairs) await syncSessionSpaces(source, target);
+      return json(res, 200, { ok: true, accounts: uids.length, pairs: pairs.length });
+    }).catch((error) => json(res, 500, { ok: false, error: error.message }));
+  }
+
   // 会话列表：GET /api/sessions?uid=<账号uid>&range=today|7d|30d|all（uid 缺省=当前账号；uid=空=全部账号）
   if (req.method === 'GET' && p === '/api/sessions') {
     normalizeAutoCopyLineages(DATA_DIR);
@@ -12790,7 +12872,10 @@ function handleApi(req, res) {
           else if (result.status === 'skipped') skipped++;
           else copied++;
         }
-        for (const sourceUid of new Set(srcRows.map(row => String(row.user_id || '')))) await syncSessionPins(sourceUid, targetUid);
+        for (const sourceUid of new Set(srcRows.map(row => String(row.user_id || '')))) {
+          await syncSessionPins(sourceUid, targetUid);
+          await syncSessionSpaces(sourceUid, targetUid);
+        }
         // [CodeBuddy 会话同步] 同步到当前账号时刷新 IDE workbench：扩展宿主的
         // indexCache 不因外部写 index.json 失效，侧边栏要等 TTL/重启才显示（详见
         // reloadIdeWorkbenchWindows 注释）。同步到其他账号无需刷新——切号时
