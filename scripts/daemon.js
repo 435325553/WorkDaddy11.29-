@@ -10844,6 +10844,10 @@ function decryptLegacyExport(b64, password) {
   return Buffer.concat([decipher.update(data), decipher.final()]).toString('utf8');
 }
 
+// 账号快照的最后一份成功结果。跨天时本地 SQLite/凭据文件可能短暂不可用，
+// 面板刷新必须继续返回可读数据，而不是 500 让所有账号变空白。
+let lastAccountsPayload = null;
+
 function handleApi(req, res) {
   const url = new URL(req.url, `http://${req.headers.host || HOST}`);
   const p = url.pathname;
@@ -11776,46 +11780,62 @@ function handleApi(req, res) {
   }
 
   if (req.method === 'GET' && p === '/api/accounts') {
-    const accounts = listAccountsWithRuntimeTokenCache();
-    const checkinAutomationEnabled = readCurrentAutomations().some(task => task.enabled && stepsContainCheckin(task.steps));
-    const cache = loadCheckinCache();
-    const today = todayStr();
-    return CREDIT_USAGE_STORE.listDailyCheckins(accounts.map((a) => a.uid), today)
-      .catch((error) => {
-        log('[checkin] 读取 SQLite 标记失败: ' + error.message);
-        return {};
-      })
-      .then((dbCheckins) => {
-        const enriched = accounts.map((a) => {
-          const c = dbCheckins[a.uid] || cache[a.uid];
-          const checked = c && c.ok && (c.verified === true || classifyCheckinResult({ httpOk: true, code: c.code, message: c.message }).ok)
-            ? c
-            : null;
-          const cachedCredit = isAccountIdentityExpired(a) ? null : accountCreditCache.get(a.uid);
-          return Object.assign({}, a, { creditSegments: [] }, cachedCredit || {}, {
-            checkin: checkinDisplayValue(checked, today),
-            activityStreak: growthStreakCache.peek(a.uid),
+    function sendAccounts(payload) {
+      lastAccountsPayload = payload;
+      return json(res, 200, payload);
+    }
+    try {
+      const accounts = listAccountsWithRuntimeTokenCache();
+      const checkinAutomationEnabled = readCurrentAutomations().some(task => task.enabled && stepsContainCheckin(task.steps));
+      const cache = loadCheckinCache();
+      const today = todayStr();
+      return CREDIT_USAGE_STORE.listDailyCheckins(accounts.map((a) => a.uid), today)
+        .catch((error) => {
+          log('[checkin] 读取 SQLite 标记失败: ' + error.message);
+          return {};
+        })
+        .then((dbCheckins) => {
+          const enriched = accounts.map((a) => {
+            const c = dbCheckins[a.uid] || cache[a.uid];
+            const checked = c && c.ok && (c.verified === true || classifyCheckinResult({ httpOk: true, code: c.code, message: c.message }).ok)
+              ? c
+              : null;
+            const cachedCredit = isAccountIdentityExpired(a) ? null : accountCreditCache.get(a.uid);
+            return Object.assign({}, a, { creditSegments: [] }, cachedCredit || {}, {
+              checkin: checkinDisplayValue(checked, today),
+              activityStreak: growthStreakCache.peek(a.uid),
+            });
           });
-        });
-        return CREDIT_USAGE_STORE.listModelRateLimits(accounts.map((a) => a.uid), Date.now()).catch((error) => {
-            log('[model-rate-limit] 读取 SQLite 标记失败: ' + error.message);
-            return {};
-          })
-        .then((modelRateLimits) => {
-          const withLimits = enriched.map((account) => Object.assign({}, account, { modelRateLimits: modelRateLimits[account.uid] || [] }));
-          return listDailyUsage(withLimits, today)
-          .then((summaries) => {
-            const withUsage = withLimits.map((account) => summaries[account.uid]
-              ? Object.assign({}, account, { todayUsage: summaries[account.uid] })
-              : account);
-            return json(res, 200, { ok: true, checkinAutomationEnabled, current: currentAccount(), primaryUid: primaryAccountStore.get(), accountOrder: getAccountOrder(DATA_DIR), accounts: withUsage });
-          })
-          .catch((error) => {
-            log('[credits-usage] 读取本地今日用量失败: ' + error.message);
-            return json(res, 200, { ok: true, checkinAutomationEnabled, current: currentAccount(), primaryUid: primaryAccountStore.get(), accountOrder: getAccountOrder(DATA_DIR), accounts: withLimits });
+          return CREDIT_USAGE_STORE.listModelRateLimits(accounts.map((a) => a.uid), Date.now()).catch((error) => {
+              log('[model-rate-limit] 读取 SQLite 标记失败: ' + error.message);
+              return {};
+            })
+          .then((modelRateLimits) => {
+            const withLimits = enriched.map((account) => Object.assign({}, account, { modelRateLimits: modelRateLimits[account.uid] || [] }));
+            const base = () => ({ checkinAutomationEnabled, current: currentAccount(), primaryUid: primaryAccountStore.get(), accountOrder: getAccountOrder(DATA_DIR) });
+            return listDailyUsage(withLimits, today)
+            .then((summaries) => {
+              const withUsage = withLimits.map((account) => summaries[account.uid]
+                ? Object.assign({}, account, { todayUsage: summaries[account.uid] })
+                : account);
+              return sendAccounts(Object.assign({ ok: true }, base(), { accounts: withUsage }));
+            })
+            .catch((error) => {
+              log('[credits-usage] 读取本地今日用量失败: ' + error.message);
+              return sendAccounts(Object.assign({ ok: true }, base(), { accounts: withLimits }));
+            });
           });
+        })
+        .catch((error) => {
+          log('[accounts] 快照读取失败: ' + (error && error.stack || error && error.message || error));
+          if (lastAccountsPayload) return sendAccounts(Object.assign({}, lastAccountsPayload, { ok: true, stale: true }));
+          return json(res, 500, { ok: false, error: error.message });
         });
-      });
+    } catch (error) {
+      log('[accounts] 快照同步读取失败: ' + (error && error.stack || error && error.message || error));
+      if (lastAccountsPayload) return sendAccounts(Object.assign({}, lastAccountsPayload, { ok: true, stale: true }));
+      return json(res, 500, { ok: false, error: error.message });
+    }
   }
 
   // 查询指定账号的剩余积分（v2 全量资源 Account 汇总）

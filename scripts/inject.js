@@ -18513,44 +18513,68 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
       state.creditRunId++;
       state.activityRunId++;
       var requestId = state.accountRefreshId = (state.accountRefreshId || 0) + 1;
-      return api('/api/accounts')
-        .then(function (data) {
-          if (!alive || requestId !== state.accountRefreshId) return;
-          render(data);
-          refreshPersonaNotice();
-          // WorkBuddy can complete today's check-in outside WorkDaddy. Ask the
-          // idempotent official endpoint for the current account only, then
-          // patch that card in place. An enabled check-in task owns the ordered
-          // queue; do not let this current-account request jump ahead of it.
-          if (!WBS_PROFILE_IS_AI && CAPS.checkin !== false && !data.checkinAutomationEnabled && data.current && data.current.uid) {
-            api('/api/accounts/checkin-sync', {
-              method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}',
-            }).then(function (sync) {
-              if (!alive || requestId !== state.accountRefreshId || !sync || !sync.result) return;
-              var result = sync.result;
-              var current = state.accounts.filter(function (account) { return String(account.uid) === String(result.uid || data.current.uid); })[0];
-              if (!current) return;
-              current.checkin = { ok: !!result.ok, inactive: !!result.inactive, code: result.code, message: result.message };
-              updateCheckinCells([current]);
-            }).catch(function () {});
-          }
-          fetchCreditsForAccounts();
-          fetchActivityForAccounts();
-          fetchDailyProgressForAccounts(forceDailyProgress);
-          pollActiveSessionCopyNotice();
-        })
-        .catch(function (e) {
-          if (!alive || requestId !== state.accountRefreshId) return;
-          if (state.accounts.length) {
-            toast('账号刷新失败，已保留上次结果', true, root);
-            return;
-          }
-          var msg = '<div class="wbs-empty">无法连接本地服务: ' + esc(e.message || e) + '<br>请确认守护进程已运行</div>';
-          var list = accountsPane.querySelector('.wbs-acct-list');
-          if (!list) { list = el('div', 'wbs-acct-list'); accountsPane.insertBefore(list, accountsPane.firstChild); }
-          list.innerHTML = msg;
-          state.accountLayoutKey = null;
-        });
+
+      function enrichAccounts() {
+        fetchCreditsForAccounts();
+        fetchActivityForAccounts();
+        fetchDailyProgressForAccounts(forceDailyProgress);
+        pollActiveSessionCopyNotice();
+      }
+
+      function loadAccounts(attempt) {
+        return api('/api/accounts')
+          .then(function (data) {
+            if (!alive || requestId !== state.accountRefreshId) return;
+            // 渲染异常不应该被误报成「账号刷新失败」：接口数据已到手就保留它。
+            try {
+              render(data);
+            } catch (renderError) {
+              console.warn('[wbs] 账号卡片渲染失败', renderError);
+              if (data && data.accounts) state.accounts = mergeAccountSnapshot(state.accounts || [], data.accounts);
+            }
+            refreshPersonaNotice();
+            // WorkBuddy can complete today's check-in outside WorkDaddy. Ask the
+            // idempotent official endpoint for the current account only, then
+            // patch that card in place. An enabled check-in task owns the ordered
+            // queue; do not let this current-account request jump ahead of it.
+            if (!WBS_PROFILE_IS_AI && CAPS.checkin !== false && !data.checkinAutomationEnabled && data.current && data.current.uid) {
+              api('/api/accounts/checkin-sync', {
+                method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}',
+              }).then(function (sync) {
+                if (!alive || requestId !== state.accountRefreshId || !sync || !sync.result) return;
+                var result = sync.result;
+                var current = state.accounts.filter(function (account) { return String(account.uid) === String(result.uid || data.current.uid); })[0];
+                if (!current) return;
+                current.checkin = { ok: !!result.ok, inactive: !!result.inactive, code: result.code, message: result.message };
+                updateCheckinCells([current]);
+              }).catch(function () {});
+            }
+            enrichAccounts();
+          })
+          .catch(function (e) {
+            if (!alive || requestId !== state.accountRefreshId) return;
+            // 跨天首次打开时守护进程可能正在做每日 token 保活/文件轮转，
+            // 首个快照请求偶发失败。重试一次，避免误报并让面板保持可用。
+            if (attempt < 1) {
+              console.warn('[wbs] 账号快照首次读取失败，重试一次', e && e.message || e);
+              return new Promise(function (resolve) { setBuildTimeout(resolve, 600); })
+                .then(function () { return loadAccounts(attempt + 1); });
+            }
+            console.warn('[wbs] 账号快照刷新失败', e && e.message || e);
+            if (state.accounts.length) {
+              toast('账号刷新失败，已保留上次结果', true, root);
+              // 保留旧卡片的同时继续拉取积分/活跃度，不能让所有账号变成空白。
+              enrichAccounts();
+              return;
+            }
+            var msg = '<div class="wbs-empty">无法连接本地服务: ' + esc(e.message || e) + '<br>请确认守护进程已运行</div>';
+            var list = accountsPane.querySelector('.wbs-acct-list');
+            if (!list) { list = el('div', 'wbs-acct-list'); accountsPane.insertBefore(list, accountsPane.firstChild); }
+            list.innerHTML = msg;
+            state.accountLayoutKey = null;
+          });
+      }
+      return loadAccounts(0);
     }
 
     function updateAccountSummary() {
